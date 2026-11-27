@@ -193,6 +193,8 @@ end
 
 bind('h', 'CMD|ALT', 'Cmd+Alt+H', 'previous tab', act.ActivateTabRelative(-1))
 bind('l', 'CMD|ALT', 'Cmd+Alt+L', 'next tab', act.ActivateTabRelative(1))
+bind('h', 'CMD|ALT|CTRL', 'Cmd+Alt+Ctrl+H', 'move tab left', act.MoveTabRelative(-1))
+bind('l', 'CMD|ALT|CTRL', 'Cmd+Alt+Ctrl+L', 'move tab right', act.MoveTabRelative(1))
 
 bind('c', 'CMD|ALT', 'Cmd+Alt+C', 'pick a tab color', act.InputSelector {
   title = 'Tab color',
@@ -251,10 +253,10 @@ end
 -- Cheat sheet: choosing a binding runs it
 local cheat_choices = {}
 for i, e in ipairs(cheat_sheet) do
-  table.insert(cheat_choices, { id = tostring(i), label = string.format('%-14s %s', e.label, e.desc) })
+  table.insert(cheat_choices, { id = tostring(i), label = string.format('%-16s %s', e.label, e.desc) })
 end
 for _, e in ipairs(shell_commands) do
-  table.insert(cheat_choices, { id = 'shell', label = string.format('%-14s %s', 'shell', e.label .. '  ' .. e.desc) })
+  table.insert(cheat_choices, { id = 'shell', label = string.format('%-16s %s', 'shell', e.label .. '  ' .. e.desc) })
 end
 bind(cheat_key, cheat_mods, cheat_label, 'show this cheat sheet', act.InputSelector {
   title = 'WezTerm shortcuts (Enter runs a binding)',
