@@ -54,3 +54,20 @@ chars = "\u001bb"
 key = "Right"
 mods = "Alt"
 chars = "\u001bf"
+
+# Tools such as Claude Code only emit OSC 8 hyperlinks (link text with a URL
+# behind it) to terminals they recognise; Alacritty supports them but is not
+# detected, so force it.
+[env]
+FORCE_HYPERLINK = "1"
+
+# iTerm-style: Cmd+click opens a hyperlink or a plain URL. Declaring a hint
+# replaces Alacritty's built-in list, so the default URL hint is restated with
+# its regex and keyboard binding, only the mouse modifier differs.
+[[hints.enabled]]
+regex = "(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file:|git://|ssh:|ftp://)[^\u0000-\u001F\u007F-\u009F<>\"\\s{-}\\^⟨⟩`\\\\]+"
+hyperlinks = true
+post_processing = true
+command = { program = "sh", args = ["-c", "if command -v open >/dev/null; then open \"$0\"; else xdg-open \"$0\"; fi"] }
+mouse = { enabled = true, mods = "Command" }
+binding = { key = "U", mods = "Control|Shift" }
