@@ -17,6 +17,7 @@
 #
 # Usage (exposed system-wide as the `bw-run` executable in executables/bin):
 #   bw-run <command> [args...]
+#   bw-run --password <command> [args...]   (skip Touch ID, type the master password)
 #   bw-run --agent-status
 #   bw-run --stop-agent
 #   bw-run --setup-touchid | --remove-touchid | --touchid-status   (macOS)
@@ -70,6 +71,9 @@ RESOLVE_REFS="$SCRIPT_DIR/resolve-refs.py"
 # `true` in config/envi_env on a Mac you sit at; leave `false` on machines you
 # only reach over SSH (else an agent there would pop a sheet nobody can tap).
 : "${BW_TOUCHID_HEADLESS:=false}"
+# Set by the leading `--password` flag: skip Touch ID for this run and go straight
+# to the master-password prompt (over SSH, where nobody can tap the sensor).
+BW_FORCE_PASSWORD=false
 
 # Prefer XDG_RUNTIME_DIR (Linux: tmpfs, per-user, short path — ideal for sockets),
 # then TMPDIR (macOS), then /tmp. Short paths matter: AF_UNIX caps at ~104 chars.
@@ -148,7 +152,7 @@ _touchid_should_use() {
 # tap. Writes the raw session key to stdout; diagnostics to stderr.
 unlock_session() {
   local account pw session
-  if touchid_should_use && command -v python3 >/dev/null 2>&1; then
+  if [ "$BW_FORCE_PASSWORD" != true ] && touchid_should_use && command -v python3 >/dev/null 2>&1; then
     account=$(bw_account_email)
     if pw=$(python3 "$TOUCHID_RACE" "$KEYCHAIN_HELPER" "$account" "$BW_TOUCHID_TIMEOUT" "$BW_TOUCHID_HEADLESS") && [ -n "$pw" ]; then
       if session=$(BW_MASTER_PW="$pw" bw unlock --passwordenv BW_MASTER_PW --raw 2>/dev/null); then
@@ -264,7 +268,7 @@ resolve_one() {
 resolve_secrets_json() {
   echo "" >&2
   echo "=== Bitwarden Secret Agent ===" >&2
-  if touchid_should_use; then
+  if [ "$BW_FORCE_PASSWORD" != true ] && touchid_should_use; then
     echo "Unlocking the AI vault." >&2
   else
     echo "Unlocking the AI vault. Enter your master password when prompted." >&2
@@ -361,6 +365,12 @@ stop_agent() {
 # ~~~~~~~~~~~~~~~~~~~~~~~ Main ~~~~~~~~~~~~~~~~~~~~~~~~ #
 
 run_shell=false
+if [ "${1:-}" = "--password" ]; then
+  # Only changes how a locked vault is unlocked; with the agent already running it
+  # is a no-op. `bw unlock` reads the password from the terminal, never from argv.
+  BW_FORCE_PASSWORD=true
+  shift
+fi
 case "${1:-}" in
   --stop-agent)
     stop_agent
@@ -393,9 +403,11 @@ case "${1:-}" in
     shift
     ;;
   "")
-    echo "Usage: bw-run <command> [args...]"
+    echo "Usage: bw-run [--password] <command> [args...]"
     echo ""
     echo "Options:"
+    echo "  --password        Unlock with the master password, skip Touch ID (for SSH);"
+    echo "                    combine: bw-run --password true | --password --shell"
     echo "  --shell           Open a shell with the secrets loaded (use \$VAR directly)"
     echo "  --stop-agent      Stop the background secret agent (wipes secrets from memory)"
     echo "  --agent-status    Check if the agent is running"

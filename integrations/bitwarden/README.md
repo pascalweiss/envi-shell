@@ -36,6 +36,7 @@ exec zsh                               # pick up the `bw-run` command
 ```bash
 bw-run <command> [args...]   # first run: prompts master password once
 bw-run --shell               # open a shell with secrets loaded (use $VAR directly)
+bw-run --password true       # unlock with the master password, no Touch ID (SSH)
 bw-run --agent-status
 bw-run --stop-agent          # wipe secrets from memory now
 ```
@@ -79,8 +80,10 @@ Just **place your finger**, no keyboard needed. Or **press any key** to abort to
 master-password prompt. Everything else is unchanged. Needs the Swift toolchain
 (Xcode Command Line Tools) and a Mac with Touch ID.
 
-**Over SSH / in tmux:** you cannot tap Touch ID over SSH, so press any key and type
-the master password instead. There is no local-vs-remote auto-detection on purpose:
+**Over SSH / in tmux:** you cannot tap Touch ID over SSH. Run
+`bw-run --password true` (or `bw-run --password <cmd>`, `bw-run --password --shell`):
+it skips the Touch ID sheet and asks for the master password right away. Without the
+flag, press any key at the sheet and type the master password instead. There is no local-vs-remote auto-detection on purpose:
 with a persistent tmux server attached from both the console and SSH (and env vars
 going stale), it cannot be guessed reliably, so the keypress is the manual escape.
 The keys you press to abort are flushed from the terminal before the password

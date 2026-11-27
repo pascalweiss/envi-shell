@@ -53,7 +53,8 @@ a secret is set, print its length, never its content.
   completes without a new terminal. The sheet auto-dismisses after `BW_TOUCHID_TIMEOUT`s.
 - If headless Touch ID is off, or the sheet times out, or you get a "readline was closed"
   style failure (no terminal, so the master-password prompt can't be answered), fall back
-  to asking the user to run any `bw-run ...` once to unlock. Never try to supply the
+  to asking the user to run `bw-run --password true` in their own terminal once to unlock
+  (over SSH this skips the Touch ID sheet and asks for the master password directly). Never try to supply the
   password, and never put a password on a command line or in the environment.
 - `bw-run --stop-agent` wipes the secrets from memory; the agent also auto-expires.
 

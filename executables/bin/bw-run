@@ -6,7 +6,7 @@
 # in every shell and script that inherits envi's PATH — not just interactive zsh.
 # It simply execs the real wrapper in the bitwarden integration folder.
 #
-#   bw-run <command> [args...]
+#   bw-run [--password] <command> [args...]
 #   bw-run --agent-status
 #   bw-run --stop-agent
 
