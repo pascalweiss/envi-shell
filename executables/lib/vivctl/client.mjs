@@ -12,7 +12,7 @@ import {PASSWORD_MIN} from './lock.mjs';
 const ENTRY = fileURLToPath(new URL('./vivctl.mjs', import.meta.url));
 
 function parseArgs(argv) {
-  const valued = new Set(['title', 'color', 'into', 'stack', 'max', 'to', 'window', 'text', 'at']), flags = new Set(['json', 'focus', 'enter', 'force', 'password', 'remove']);
+  const valued = new Set(['title', 'color', 'into', 'stack', 'max', 'to', 'window', 'text', 'at', 'seconds']), flags = new Set(['json', 'focus', 'enter', 'force', 'password', 'remove']);
   const out = {pos: [], opt: {}};
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -29,6 +29,23 @@ const ids = (pos, what = 'tab') => pos.map(s => { if (!/^\d+$/.test(s)) throw ne
 const lockLine = r => r.authOff ? 'lock: off (VIVCTL_AUTH=off)'
   : r.locked ? `locked, run \`vivctl unlock\` (Touch ID)${r.password ? ' or `vivctl unlock --password`' : ''}` : `unlocked, ${r.minutesLeft} min left`;
 const clip = (s, n) => (s.length > n ? s.slice(0, n - 1) + '~' : s);
+const pct = x => (x === null ? 'new' : `${(x * 100).toFixed(1)}%`);
+const mb = x => (x === null ? '-' : `${Math.round(x / 2 ** 20)}M`);
+// One block per process, busiest first: CPU of the whole process (100% is one core), its memory,
+// and the tabs it runs, each with the share its own main thread had.
+function printTop(r) {
+  console.log(`Vivaldi: ${pct(r.total)} CPU over ${r.seconds}s (100% = one core)\n`);
+  console.log(`${'CPU'.padStart(7)} ${'MEM'.padStart(6)} ${'PID'.padEnd(6)} WHAT`);
+  for (const q of r.processes) {
+    const head = `${pct(q.cpu).padStart(7)} ${mb(q.memory).padStart(6)} ${String(q.pid).padEnd(6)} `;
+    if (!q.pages.length) { console.log(head + q.what); continue; }
+    q.pages.forEach((x, i) => {
+      const who = x.ui ? 'Vivaldi UI' : `${x.tab === undefined ? '-' : x.tab}${x.active ? '*' : ''} ${clip(x.title || '', 40)}  ${clip(x.url || '', 50)}`;
+      const own = q.pages.length > 1 ? ` (main thread ${pct(x.mainThread)})` : '';
+      console.log((i ? ' '.repeat(head.length) : head) + who + own);
+    });
+  }
+}
 
 const HELP = `vivctl: manage Vivaldi tabs and tab stacks
 
@@ -50,6 +67,8 @@ const HELP = `vivctl: manage Vivaldi tabs and tab stacks
   vivctl close-stack STACK            close a stack with all its tabs
   vivctl close TABID...               close tabs
   vivctl windows [--json]             list windows: id, tabs, stacks
+  vivctl top [--seconds N] [--json]   CPU and memory per process over N seconds (default 3), with
+                                      the tabs each renderer runs; which tab makes Vivaldi busy
   vivctl move TABID... --to WINDOW|new [--focus]
   vivctl move --stack STACK --to WINDOW|new
   vivctl move --window WINDOW --to WINDOW
@@ -104,6 +123,12 @@ export async function client(cmd, argv) {
       if (pos.length !== 1) throw new UserError(`usage: vivctl ${cmd} STACK`);
       return out(await request({op: cmd, stack: pos[0]}));
     case 'close': return out(await request({op: 'close', tabs: ids(pos)}));
+    case 'top': {
+      const seconds = opt.seconds === undefined ? undefined : Number(opt.seconds);
+      if (seconds !== undefined && !Number.isFinite(seconds)) throw new UserError('--seconds takes a number');
+      const r = await request({op: 'top', seconds});
+      return opt.json ? out(r) : printTop(r);
+    }
     case 'windows': {
       const w = await request({op: 'windows'});
       return opt.json ? out(w) : w.forEach(x => console.log(`${String(x.id).padEnd(11)} tabs: ${String(x.tabs).padEnd(4)} stacks: ${String(x.stacks).padEnd(3)}${x.focused ? ' focused' : ''}${x.state !== 'normal' ? ' ' + x.state : ''}`));

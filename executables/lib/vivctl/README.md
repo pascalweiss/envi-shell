@@ -19,6 +19,7 @@ vivctl unstack research                       dissolve, keep the tabs
 vivctl close-stack research                   close the stack and all its tabs
 vivctl tabs [--json]                          every tab with its stack, query and fragment of URLs cut off
 vivctl windows [--json]                       every window: id, number of tabs and stacks
+vivctl top [--seconds N] [--json]             which tab makes Vivaldi busy: CPU and memory per process (see Top)
 vivctl move 123 456 --to <window>|new         move tabs to another window, or a new one
 vivctl move --stack research --to new         move a whole stack; it stays a stack
 vivctl move --window <a> --to <b>             move every tab of window a into b, which closes a
@@ -309,6 +310,44 @@ switch under Local Network is the one that counts. The wrapper builds the helper
 Touch ID helper; if that fails, it says so and Vivaldi starts directly, which works everywhere
 except on the local network. `daemon.log` notes a direct start.
 
+## Top
+
+`vivctl top` measures for 3 seconds (`--seconds 1` to `30`) and prints every Vivaldi process,
+busiest first, with the tabs it runs. The tab marked `*` is an active one.
+
+```
+Vivaldi: 74.3% CPU over 3s (100% = one core)
+
+    CPU    MEM PID    WHAT
+  70.8%   160M 66425  1350167823 Busy  http://127.0.0.1:8765/busy.html
+   1.9%   409M 61442  Vivaldi UI
+   0.5%   142M 66518  1350167822 Calm  http://127.0.0.1:8765/calm.html (main thread 0.4%)
+                      1350167824 Calm  http://127.0.0.1:8765/calm.html (main thread 0.0%)
+   0.3%   178M 61429  GPU (drawing, video, animations)
+```
+
+Chromium's task manager API (`chrome.processes`) does not exist in Vivaldi's UI page, and CDP
+names no process for a tab. What CDP has is `SystemInfo.getProcessInfo`, the CPU time so far of
+every process, and `Performance.getMetrics` on a page, whose `ProcessTime` is the CPU time so far
+of the renderer the page runs in. Read in the same moment they are the same number, which is how
+a page finds its process. Then:
+
+- **CPU is the whole process**, workers and iframes of the same site included, the way Activity
+  Monitor counts it; 100% is one core. A tab in a renderer of its own is the whole story.
+- **Tabs of one site often share a renderer.** Then each tab also shows how busy its own main
+  thread was, which tells them apart (it is time spent in tasks, not CPU time, so it can exceed
+  the process figure).
+- **A renderer without a page** runs an extension, a service worker, or an iframe of another
+  site; which one, CDP does not say. A busy one of those and a quiet page next to it is an ad or
+  an embedded player.
+- **A busy GPU process** is drawing: video, animations, WebGL, usually in a visible tab.
+- **Memory** is the resident size from `ps`, which counts shared pages once per process.
+- Tabs that are not loaded (hibernated) have no renderer and do not appear.
+- Two tabs with the same URL and title cannot be told apart and may come out swapped.
+
+`top` reads titles and URL paths like `tabs` and nothing of the pages themselves, so it stays
+behind the lock like every other command.
+
 ## Moving between windows
 
 `move` uses the call behind Vivaldi's own "Move to window" (`tabsPrivate.move` with target `-1`,
@@ -363,6 +402,7 @@ relies on are undocumented, and a changed one shows up there as a failure.
   - `ops.mjs`: the whitelist of operations, the only way anything reaches the browser
   - `browser.mjs`: CDP over the pipe, calls into Vivaldi's UI pages
   - `pages.mjs`: the web page behind a tab, and input that is verified to arrive
+  - `usage.mjs`: CPU and memory per process and tab, for `top`
   - `ui-scripts.mjs`, `page-scripts.mjs`: the fixed code that runs in Vivaldi's UI page and in
     web pages
 - `touchid.swift`: the Touch ID check, exit code 0 only if the owner authenticated

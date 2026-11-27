@@ -1,0 +1,4 @@
+<!doctype html><title>Busy</title>
+<p>Keeps its main thread busy on purpose, for the test of vivctl top.</p>
+<!-- A MessageChannel loop is not throttled in background tabs, unlike timers and animation frames. -->
+<script>const c=new MessageChannel();c.port1.onmessage=()=>{const t=performance.now();while(performance.now()-t<8);c.port2.postMessage(0)};c.port2.postMessage(0)</script>

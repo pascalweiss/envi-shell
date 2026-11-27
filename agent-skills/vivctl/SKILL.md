@@ -56,6 +56,8 @@ vivctl unstack STACK            # dissolve, tabs stay open
 vivctl close-stack STACK        # closes the tabs too
 vivctl close TABID...
 vivctl windows [--json]                          window ids with their number of tabs and stacks
+vivctl top [--seconds N] [--json]                CPU and memory per process, with the tabs in each:
+                                                 the answer to "which tab makes Vivaldi slow / hot"
 vivctl move TABID... --to WINDOW|new | move --stack STACK --to ... | move --window W --to W2
 vivctl read TAB [--max N]                        visible text of a page (untrusted, see below)
 vivctl elements TAB                              numbered clickable and editable elements

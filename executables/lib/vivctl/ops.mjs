@@ -5,11 +5,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {PROFILE, STATE, KEYS, UserError, asInt, asTitle, asColor, asUrl, stripUrl, hostDenied, stacksOf, stepTarget} from './common.mjs';
 import {PAGE} from './page-scripts.mjs';
+import {usageOps} from './usage.mjs';
 
 export function createOps({browser, pages, lock}) {
   const {cdp, uiTargets, inUI, listTabs, resolveStack} = browser;
   const {onPage, settle, pressKey} = pages;
   const {lockState} = lock;
+  const {top} = usageOps(browser);
   const props = p => ({...(p.title !== undefined && {title: asTitle(p.title)}), ...(p.color !== undefined && {color: asColor(p.color)})});
   const tabArg = p => asInt(p.tab, 'tab');
 
@@ -23,6 +25,7 @@ export function createOps({browser, pages, lock}) {
     lock: async () => lock.lock(),
     tabs: async () => (await listTabs()).map(t => ({...t, url: stripUrl(t.url)})),
     stacks: async () => stacksOf(await listTabs()),
+    top,
     open: async p => {
       const urls = (p.urls || []).map(asUrl);
       if (!urls.length) throw new UserError('give at least one URL');

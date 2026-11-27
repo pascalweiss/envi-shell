@@ -213,6 +213,15 @@ check "page reports its viewport" "x" "$VW"
 check "screenshot is one pixel per CSS pixel" "${VW:-unknown}" \
   "$(python3 -c "import struct,sys;d=open(sys.argv[1],'rb').read(24);print('%dx%d'%struct.unpack('>II',d[16:24]))" "$f")"
 
+echo "== top"
+B="$(v open "$URL/busy.html" | tabid)"; sleep 1
+TOP="$(v top --seconds 2 --json)"
+check "top names the busy tab first" "$B" "$(jq_ "print([x.get('tab') for p in d['processes'] for x in p['pages']][0])" <<<"$TOP")"
+check "top sees the busy tab working" "busy" "$(jq_ "p=d['processes'][0];print('busy' if p['cpu']>0.2 else p['cpu'])" <<<"$TOP")"
+check "top lists the GPU process" "GPU" "$(v top --seconds 1)"
+check "top refuses a silly interval" "between 1 and 30" "$(v top --seconds 99 2>&1)"
+v close "$B" >/dev/null
+
 echo "== windows and move"
 wins(){ v windows --json | jq_ "print(len(d))"; }
 win_of(){ v tabs --json | jq_ "print([t['windowId'] for t in d if t['id']==$1][0])"; }
