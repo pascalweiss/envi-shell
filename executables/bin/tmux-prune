@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# tmux-prune: close tmux sessions that are no longer needed.
+#
+# A session is closed only when nobody can be using it:
+#   - no client is attached, and
+#   - every pane runs nothing but an interactive shell (no foreground program,
+#     no background job, no subshell running a program), and
+#   - nothing happened in it for at least the idle time (default 30m).
+# With --orphaned, a detached session whose panes all sit in a directory that
+# no longer exists (a removed worktree) is closed too, whatever runs in it.
+# A session with Claude Code running in any pane is never closed.
+set -euo pipefail
+
+SHELLS_RE='^(zsh|bash|sh|fish|dash|ksh|tcsh|csh|gitstatusd.*)$'
+# Programs whose session is never closed, not even with --orphaned.
+PROTECTED_RE='^claude$'
+
+usage() {
+  cat <<USAGE
+usage: $(basename "$0") [options]
+
+Closes detached tmux sessions whose panes only hold an idle shell.
+Sessions running Claude Code are always kept.
+
+  -n, --dry-run        only list what would be closed
+  -y, --yes            close without asking
+  -i, --idle DURATION  minimum time without activity (default 30m; e.g. 0, 45m, 2h, 1d)
+  -o, --orphaned       also close detached sessions whose pane directories no longer
+                       exist (removed worktrees), even when a program other than
+                       Claude Code runs in them
+  -v, --verbose        also list the sessions that are kept, and why
+  -h, --help           show this help
+USAGE
+  exit "${1:-0}"
+}
+
+to_seconds() {
+  case "$1" in
+    *[!0-9smhd]* | '') echo "invalid duration: $1" >&2; exit 2 ;;
+    *d) echo $(( ${1%d} * 86400 )) ;;
+    *h) echo $(( ${1%h} * 3600 )) ;;
+    *m) echo $(( ${1%m} * 60 )) ;;
+    *s) echo "${1%s}" ;;
+    *)  echo "$1" ;;
+  esac
+}
+
+human_age() {
+  local s=$1
+  if   (( s >= 86400 )); then echo "$(( s / 86400 ))d"
+  elif (( s >= 3600 ));  then echo "$(( s / 3600 ))h"
+  else echo "$(( s / 60 ))m"
+  fi
+}
+
+dry_run=0 yes=0 orphaned=0 verbose=0 idle=1800
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -n|--dry-run)  dry_run=1 ;;
+    -y|--yes)      yes=1 ;;
+    -o|--orphaned) orphaned=1 ;;
+    -v|--verbose)  verbose=1 ;;
+    -i|--idle)     [ $# -ge 2 ] || usage 2; idle=$(to_seconds "$2"); shift ;;
+    -h|--help)     usage 0 ;;
+    *)             echo "unknown option: $1" >&2; usage 2 ;;
+  esac
+  shift
+done
+
+command -v tmux >/dev/null 2>&1 || { echo "tmux not found in PATH" >&2; exit 1; }
+tmux list-sessions >/dev/null 2>&1 || { echo "no tmux server running"; exit 0; }
+
+# One process table for all panes: "pid ppid command" with the command reduced
+# to its basename and a login shell's leading dash removed.
+proctab=$(ps -A -o pid= -o ppid= -o comm= | awk '{
+  c = $3; for (i = 4; i <= NF; i++) c = c " " $i
+  sub(/.*\//, "", c); sub(/^-/, "", c); print $1, $2, c
+}')
+
+# Prints the first process in the tree below (and including) pid $1 whose name
+# matches ($2 = match) or does not match ($2 = nomatch) the regex $3.
+find_process() {
+  awk -v root="$1" -v mode="$2" -v re="$3" '
+    { parent[$1] = $2; name[$1] = $3; for (i = 4; i <= NF; i++) name[$1] = name[$1] " " $i }
+    END {
+      for (p in name) {
+        q = p
+        while (q != "" && q != root && q != 0 && q != 1) q = parent[q]
+        if (q != root) continue
+        if ((mode == "match") == (name[p] ~ re)) { print name[p]; exit }
+      }
+    }' <<<"$proctab"
+}
+
+now=$(date +%s)
+kill_list=() kill_reason=() kept=()
+
+while IFS=$'\t' read -r name attached activity; do
+  age=$(( now - activity ))
+  if [ "$attached" != "0" ]; then
+    kept+=("$name	attached"); continue
+  fi
+
+  busy="" protected="" all_gone=1
+  while IFS=$'\t' read -r pid cmd path; do
+    [ -d "$path" ] && all_gone=0
+    if [ -z "$protected" ]; then
+      if [[ "$cmd" =~ $PROTECTED_RE ]]; then protected=$cmd
+      else protected=$(find_process "$pid" match "$PROTECTED_RE"); fi
+    fi
+    if [ -z "$busy" ]; then
+      if [[ ! "$cmd" =~ $SHELLS_RE ]]; then busy=$cmd
+      else busy=$(find_process "$pid" nomatch "$SHELLS_RE"); fi
+    fi
+  done < <(tmux list-panes -s -t "=$name" -F $'#{pane_pid}\t#{pane_current_command}\t#{pane_current_path}')
+
+  if [ -n "$protected" ]; then
+    kept+=("$name	runs $protected (protected)")
+  elif [ "$orphaned" = 1 ] && [ "$all_gone" = 1 ]; then
+    kill_list+=("$name"); kill_reason+=("directory gone, idle $(human_age "$age")")
+  elif [ -n "$busy" ]; then
+    kept+=("$name	runs $busy")
+  elif (( age < idle )); then
+    kept+=("$name	active $(human_age "$age") ago")
+  else
+    kill_list+=("$name"); kill_reason+=("idle shell, $(human_age "$age")")
+  fi
+done < <(tmux list-sessions -F $'#{session_name}\t#{session_attached}\t#{session_activity}')
+
+if [ "$verbose" = 1 ] && [ "${#kept[@]}" -gt 0 ]; then
+  echo "Kept:"
+  printf '%s\n' "${kept[@]}" | awk -F'\t' '{ printf "  %-24s %s\n", $1, $2 }'
+  echo
+fi
+
+if [ "${#kill_list[@]}" -eq 0 ]; then
+  echo "Nothing to close."
+  exit 0
+fi
+
+echo "To close (${#kill_list[@]}):"
+for i in "${!kill_list[@]}"; do
+  printf '  %-24s %s\n' "${kill_list[$i]}" "${kill_reason[$i]}"
+done
+
+[ "$dry_run" = 1 ] && exit 0
+
+if [ "$yes" != 1 ]; then
+  if [ ! -t 0 ]; then
+    echo "not a terminal: pass --yes to close, or --dry-run to only list" >&2
+    exit 1
+  fi
+  printf 'Close these sessions? [y/N] '
+  read -r answer
+  case "$answer" in [Yy]*) ;; *) echo "Nothing closed."; exit 0 ;; esac
+fi
+
+closed=0
+for s in "${kill_list[@]}"; do
+  if tmux kill-session -t "=$s" 2>/dev/null; then closed=$(( closed + 1 )); fi
+done
+echo "Closed $closed session(s)."
