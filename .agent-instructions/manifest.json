@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "generated": [
+    ".agents/rules/agent-instructions.md",
+    ".agents/rules/agent-skills.md",
+    ".agents/rules/architecture.md",
+    ".agents/rules/coding-style.md",
+    ".agents/rules/commands.md",
+    ".agents/rules/core.md",
+    ".agents/rules/git.md",
+    ".claude/rules/agent-skills.md",
+    ".claude/rules/architecture.md",
+    ".claude/rules/coding-style.md",
+    ".claude/rules/commands.md",
+    ".claude/rules/git.md",
+    "AGENTS.md",
+    "CLAUDE.md"
+  ]
+}
