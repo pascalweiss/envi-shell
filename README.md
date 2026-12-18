@@ -190,6 +190,7 @@ Envi automatically detects and configures the following tools when present:
 | **tmux** | Auto-start, custom theme, session management | Full mode only |
 | **Angular** | CLI autocompletion | Full mode only |
 | **Flux** | CLI autocompletion | Full mode only |
+| **Raycast** | Script Commands for global hotkeys (Vivaldi Quick Commands); registered once by hand, see `integrations/raycast/README.md` | Not loaded at shell start |
 
 **Note:** The "Conditional?" column indicates which tools respect the `ENVI_TMUX_ONLY` optimization flag. When enabled, minimal tools run outside tmux for faster startup, while full tools only run inside tmux or when ENVI_TMUX_ONLY is false.
 
@@ -221,6 +222,7 @@ Envi automatically detects and configures the following tools when present:
 │   ├── homebrew/                 Homebrew setup
 │   ├── neovim/                   Neovim configuration
 │   ├── node/                     Node.js/NVM setup
+│   ├── raycast/                  Raycast Script Commands (global hotkeys)
 │   ├── ssh/                      SSH agent setup
 │   ├── tmux/                     Tmux configuration and theme
 │   └── zsh/                      Zsh configuration and themes
