@@ -10,9 +10,12 @@ is no `init.sh` for that reason: nothing would run at shell start.
 
 ## Setting up a machine (once)
 
-1. Raycast, Settings, Extensions, `+`, Add Script Directory: choose
-   `~/.envi/integrations/raycast/script-commands`.
-2. Find the command in the list and assign a hotkey in the Hotkey column.
+1. Raycast Settings, sidebar entry **Script Commands** (or type `script` into the settings
+   search). Click `+` next to **Script Folders** and choose
+   `~/.envi/integrations/raycast/script-commands` (Cmd+Shift+G in the file dialog takes a
+   path, Cmd+Shift+. shows hidden folders such as `.envi`).
+2. The scripts appear further down under **Script Commands**. Click **Add Hotkey** in a
+   script's row and press the shortcut. If one is missing, run "Reload Script Commands".
 3. On the first run macOS asks whether Raycast may control "System Events" (Automation)
    and may need Accessibility access for Raycast. Allow both.
 
