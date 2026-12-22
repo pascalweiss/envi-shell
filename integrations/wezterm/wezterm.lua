@@ -275,4 +275,141 @@ if help_file then
   help_file:close()
 end
 
+-- Debug: window size diagnostics. The window shrink observed when switching
+-- tabs is logged with the remembered size (cols/rows/pixels) of ALL tabs at
+-- that moment, so the numbers are frozen before the window can adapt to it.
+-- Two sensors, because it is unclear which events a mux-driven resize emits:
+--   1. window-resized (immediate, if the event fires for this resize kind)
+--   2. update-right-status (polls on status_update_interval; logs whenever
+--      the active tab or any tab size changes; deduped via wezterm.GLOBAL)
+-- Watch it live with:  tail -f ~/.cache/wezterm-window-size.log
+-- lock_window_size = true additionally snaps the window back to its previous
+-- (larger) size whenever it shrinks. Deliberate manual shrinks are reverted
+-- too, which is why the lock ships disabled.
+local size_log_file = wezterm.home_dir .. '/.cache/wezterm-window-size.log'
+local lock_window_size = false
+local vtag = 'v' .. wezterm.version -- marks each log line with the writing instance
+
+wezterm.GLOBAL.win_last_size = wezterm.GLOBAL.win_last_size or {}
+wezterm.GLOBAL.win_size_state = wezterm.GLOBAL.win_size_state or {}
+wezterm.GLOBAL.win_just_restored = wezterm.GLOBAL.win_just_restored or {}
+
+local function size_log(line)
+  local ok, err = pcall(function()
+    local f = io.open(size_log_file, 'a')
+    if f then
+      f:write(wezterm.strftime('%Y-%m-%d %H:%M:%S ') .. line .. '\n')
+      f:close()
+    end
+  end)
+  if not ok then wezterm.log_error('size_log failed: ' .. tostring(err)) end
+end
+
+-- The id of a tab-like object: MuxTab/gui Tab objects expose tab_id as a
+-- METHOD, TabInformation tables carry it as a plain field. Numbers pass
+-- through unchanged.
+local function tab_id_of(item)
+  if item == nil then return nil end
+  if type(item) == 'number' then return item end
+  local ok, id = pcall(function() return item.tab_id end)
+  if ok and type(id) == 'function' then
+    local ok2, tid = pcall(function() return item:tab_id() end)
+    if ok2 then return tid end
+    return nil
+  elseif ok then
+    return id
+  end
+  return nil
+end
+
+-- One line with the size of every tab of the given window; * marks the
+-- active tab. Accepts tab objects of any kind or bare tab ids and falls
+-- back to wezterm.mux.get_tab() for the size. Returns '?' when the tab
+-- list is unavailable.
+local function tab_sizes_line(tabs, active_id)
+  local parts = {}
+  for _, item in ipairs(tabs or {}) do
+    local tid = tab_id_of(item)
+    local tab = item
+    if type(item) == 'number' then tab = wezterm.mux.get_tab(item) end
+    if tid then
+      local size
+      if tab then
+        local ok, s = pcall(function() return tab:get_size() end)
+        if ok then size = s end
+      end
+      if not size then
+        local ok, s = pcall(function() return wezterm.mux.get_tab(tid):get_size() end)
+        if ok then size = s end
+      end
+      if size then
+        table.insert(parts, string.format('%d%s %sx%s (%sx%s px)',
+          tid, tid == active_id and '*' or '',
+          tostring(size.cols or '?'), tostring(size.rows or '?'),
+          tostring(size.pixel_width or '?'), tostring(size.pixel_height or '?')))
+      else
+        table.insert(parts, string.format('%d:?', tid))
+      end
+    end
+  end
+  if #parts == 0 then return '?' end
+  return table.concat(parts, ', ')
+end
+
+-- Sensor 1: the window-resized event
+wezterm.on('window-resized', function(window, pane)
+  local ok, err = pcall(function()
+    local wid = window:window_id()
+    local dims = window:get_dimensions()
+    local active = window:active_tab()
+    local active_id = tab_id_of(active) or -1
+    local oktabs, tabs = pcall(function() return window:mux_window():tabs() end)
+    size_log(string.format('RESIZE [%s] window %d: %dx%d px, dpi %s, fullscreen %s | tabs: %s',
+      vtag, wid, dims.pixel_width, dims.pixel_height, tostring(dims.dpi),
+      tostring(dims.is_full_screen),
+      tab_sizes_line(oktabs and tabs or nil, active_id)))
+
+    -- Lock: restore the previous size when the window shrank
+    -- (wezterm.GLOBAL only allows string keys)
+    local key = tostring(wid)
+    local prev = wezterm.GLOBAL.win_last_size[key]
+    wezterm.GLOBAL.win_last_size[key] = { w = dims.pixel_width, h = dims.pixel_height }
+    if wezterm.GLOBAL.win_just_restored[key] then
+      wezterm.GLOBAL.win_just_restored[key] = nil -- this event is our own restore
+    elseif lock_window_size and prev and not dims.is_full_screen
+      and (dims.pixel_width < prev.w or dims.pixel_height < prev.h) then
+      wezterm.GLOBAL.win_just_restored[key] = true
+      window:set_inner_size(prev.w, prev.h)
+      size_log(string.format('window %d: lock restored %dx%d px', wid, prev.w, prev.h))
+    end
+  end)
+  if not ok then size_log('ERROR window-resized handler: ' .. tostring(err)) end
+end)
+
+-- Sensor 2: poll on status updates; log whenever the observed state changes.
+-- The TICK heartbeat proves the status cycle itself is running.
+wezterm.on('update-right-status', function(window, pane)
+  wezterm.GLOBAL.win_tick = (wezterm.GLOBAL.win_tick or 0) + 1
+  if wezterm.GLOBAL.win_tick == 1 or wezterm.GLOBAL.win_tick % 30 == 0 then
+    size_log('TICK #' .. wezterm.GLOBAL.win_tick .. ' [' .. vtag .. ']')
+  end
+  local ok, err = pcall(function()
+    local wid = window:window_id()
+    local active = window:active_tab()
+    local active_id = tab_id_of(active) or -1
+    local oktabs, tabs = pcall(function() return window:mux_window():tabs() end)
+    local sizes = tab_sizes_line(oktabs and tabs or nil, active_id)
+    local state = active_id .. '|' .. sizes
+    local key = tostring(wid)
+    if wezterm.GLOBAL.win_size_state[key] ~= state then
+      wezterm.GLOBAL.win_size_state[key] = state
+      size_log(string.format('STATE [%s] window %d: active tab %d | tabs: %s',
+        vtag, wid, active_id, sizes))
+    end
+  end)
+  if not ok then size_log('ERROR update-right-status handler: ' .. tostring(err)) end
+end)
+
+size_log('size logging active (config evaluated, ' .. vtag .. ')')
+
 return config
