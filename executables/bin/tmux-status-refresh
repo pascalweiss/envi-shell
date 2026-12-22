@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+#
+# Keep the slow information of the tmux status bar and pane borders in tmux
+# options, so that drawing the screen starts no process.
+#
+# A #(command) in a tmux format is started by the single-threaded tmux server
+# while it redraws, up to once per second for every pane and client, and key
+# presses wait behind it. One instance of this script per tmux server does that
+# work instead, and tmux.conf only reads the results:
+#
+#   @envi-git-branch   per pane: the current branch, empty outside a repository
+#   @envi-git-dirty    per pane: 1 with uncommitted changes, otherwise empty
+#   @envi-containers   global: output of tmux-container-count
+#   @envi-k8s          global: output of tmux-k8s-context
+#
+# tmux.conf starts it with run-shell -b. A newer instance takes over by writing
+# its PID to @envi-refresh-pid, and the older one then exits, so sourcing
+# tmux.conf again never leaves two running. It also exits with the server.
+
+if [ -z "$TMUX" ]; then
+    echo "tmux-status-refresh: must be started by a tmux server (run-shell -b)" >&2
+    exit 1
+fi
+
+GIT_INTERVAL=5
+STATUS_INTERVAL=15
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+is_current() {
+    [ "$(tmux show-options -gqv @envi-refresh-pid 2>/dev/null)" = "$$" ]
+}
+
+# Print "<pane> =<branch> =<dirty> <path>" for every pane a client can see,
+# sorted by path so that panes sharing a directory are neighbours. The "="
+# keeps an empty value from vanishing when the line is split at spaces.
+visible_panes() {
+    tmux -u list-panes -a -f '#{&&:#{session_attached},#{window_active}}' \
+        -F '#{pane_id} =#{@envi-git-branch} =#{@envi-git-dirty} #{pane_current_path}' \
+        2>/dev/null | sort -k4
+}
+
+# Set branch and dirty for the directory $1. --no-optional-locks keeps this from
+# taking the index lock away from a git command running in the pane.
+read_git_state() {
+    local line
+    branch="" dirty=""
+    while IFS= read -r line; do
+        case "$line" in
+            "# branch.head (detached)") ;;
+            "# branch.head "*) branch="${line#\# branch.head }" ;;
+            "# "*) ;;
+            *) dirty=1; break ;;
+        esac
+    done < <(git --no-optional-locks -C "$1" status --porcelain=v2 --branch 2>/dev/null)
+}
+
+# Setting any option makes tmux redraw every client, so only changes are written,
+# all of them in one call.
+refresh_git() {
+    local pane old_branch old_dirty path last_path="" branch="" dirty=""
+    local -a changes=()
+    while IFS=' ' read -r pane old_branch old_dirty path; do
+        [ -n "$path" ] || continue
+        if [ "$path" != "$last_path" ]; then
+            read_git_state "$path"
+            last_path="$path"
+        fi
+        [ "$old_branch" = "=$branch" ] ||
+            changes+=(set-option -pq -t "$pane" @envi-git-branch "$branch" ";")
+        [ "$old_dirty" = "=$dirty" ] ||
+            changes+=(set-option -pq -t "$pane" @envi-git-dirty "$dirty" ";")
+    done < <(visible_panes)
+    [ "${#changes[@]}" -eq 0 ] || tmux -u "${changes[@]}" 2>/dev/null
+}
+
+# Write the output of command $2 to the global option $1 if it changed.
+refresh_global() {
+    local value
+    value="$("$2")"
+    [ "$value" = "$(tmux -u show-options -gqv "$1" 2>/dev/null)" ] ||
+        tmux -u set-option -g "$1" "$value" 2>/dev/null
+}
+
+tmux set-option -g @envi-refresh-pid "$$" || exit 0
+
+# A loop of its own, because docker ps can hang while its daemon starts and must
+# not hold up the git information. A server without clients shows nothing, so it
+# only waits for the first one.
+while is_current; do
+    if [ -n "$(tmux list-clients 2>/dev/null)" ]; then
+        refresh_global @envi-containers "$BIN_DIR/tmux-container-count"
+        refresh_global @envi-k8s "$BIN_DIR/tmux-k8s-context"
+        sleep "$STATUS_INTERVAL"
+    else
+        sleep "$GIT_INTERVAL"
+    fi
+done &
+
+while is_current; do
+    refresh_git
+    sleep "$GIT_INTERVAL"
+done
+
+# A non-zero status would make run-shell show a message in a pane.
+exit 0
