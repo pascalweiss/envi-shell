@@ -121,56 +121,72 @@ USAGE
 
 usage_error() { { echo "Error: $*"; echo; usage; } >&2; exit 2; }
 
-# End without having run anything, because the vault is locked.
+# End without having run anything, because the vault is locked. $1: why this call did
+# not unlock it. $2: false when Touch ID cannot work, so that it is not recommended.
 refuse_locked() {
   {
     echo "bw-run: the vault is locked${1:+ ($1)}. The command was not run."
-    echo "The user unlocks it with 'bw-run true' (Touch ID, at the Mac) or, in a"
-    echo "terminal and over SSH (ssh -t), with 'bw-run --password true'."
+    if [ "${2:-true}" = true ]; then
+      echo "The user unlocks it with 'bw-run true' (Touch ID, at the Mac) or, in a"
+      echo "terminal and over SSH (ssh -t), with 'bw-run --password true'."
+    else
+      echo "The user unlocks it in a terminal with 'bw-run --password true'."
+    fi
   } >&2
   exit "$EXIT_LOCKED"
 }
 
-# True when the agent for this socket is alive. It looks at the process and never
-# connects: an agent started by an older version ends when a client hangs up early.
-# Comparing the command line keeps a recycled PID from passing for the agent.
-agent_is_running() {
-  [ -S "$SOCK_PATH" ] || return 1
+# Print the PID of the agent for this socket, or fail. Comparing the command line
+# keeps a recycled PID from a stale PID file from passing for the agent.
+agent_pid() {
   local pid cmd
   pid=$(cat "$PID_PATH" 2>/dev/null) || return 1
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
   cmd=$(ps -ww -p "$pid" -o command= 2>/dev/null) || return 1
-  [[ "$cmd" == *"secret-agent.py $SOCK_PATH $PID_PATH"* ]]
+  [[ "$cmd" == *"secret-agent.py $SOCK_PATH $PID_PATH"* ]] || return 1
+  echo "$pid"
 }
+
+# True when the agent is alive and can be reached. It never connects: an agent
+# started by an older version ends when a client hangs up early.
+agent_is_running() { [ -S "$SOCK_PATH" ] && agent_pid >/dev/null; }
 
 # True with a controlling terminal, where a person can type the master password.
 has_terminal() { ( : </dev/tty ) 2>/dev/null; }
 
-# Take the unlock lock, waiting up to $1 seconds. Sets LOCK_RESULT to `free` (got it
-# at once), `waited` (got it after another caller's unlock) or `busy` (not taken).
-# flock belongs to the open file, so it stays with this shell's fd 9 after python
-# has exited, and the system drops it when the last holder of the fd is gone.
+# `lock take` (without waiting) or `lock drop`, on the lock file open as fd 9. Exit 3:
+# another caller holds it. flock belongs to the open file, so it outlives the python
+# process, is shared with subshells, and ends when the last holder of the fd is gone.
+lock() {
+  python3 -c '
+import fcntl, sys
+try:
+    fcntl.flock(9, fcntl.LOCK_UN if sys.argv[1] == "drop" else fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(3)
+' "$1" 2>/dev/null
+}
+
+# Take the unlock lock or wait until the vault is unlocked, at most BW_UNLOCK_WAIT
+# seconds. Sets LOCK_RESULT to `free` (got the lock at once), `waited` (another caller
+# asked for an unlock meanwhile) or `busy` (that caller is still asking).
 LOCK_RESULT=""
-take_unlock_lock() {
-  if ! { exec 9>>"$LOCK_PATH"; } 2>/dev/null; then LOCK_RESULT=busy; return; fi
-  LOCK_RESULT=$(python3 -c '
-import fcntl, sys, time
-deadline = time.monotonic() + float(sys.argv[1])
-result = "free"
-while True:
-    try:
-        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        break
-    except OSError:
-        if time.monotonic() >= deadline:
-            result = "busy"
-            break
-        if result == "free":
-            print("Another bw-run is unlocking the vault, waiting for it...", file=sys.stderr)
-        result = "waited"
-        time.sleep(0.2)
-print(result)
-' "$1") || LOCK_RESULT=busy
+wait_for_lock() {
+  local rc deadline=$((SECONDS + 10#$BW_UNLOCK_WAIT))
+  LOCK_RESULT=free
+  while true; do
+    rc=0; lock take || rc=$?
+    [ "$rc" -ne 0 ] || return 0
+    [ "$rc" -eq 3 ] || die "cannot lock $LOCK_PATH"
+    if [ "$LOCK_RESULT" = free ]; then
+      echo "Another bw-run is unlocking the vault, waiting for it..." >&2
+    fi
+    LOCK_RESULT=waited
+    # Unlocked in another way than by the holder of the lock (`--password`).
+    if agent_is_running; then return 0; fi
+    if [ "$SECONDS" -ge "$deadline" ]; then LOCK_RESULT=busy; return 0; fi
+    sleep 0.5
+  done
 }
 
 # ~~~~~~~~~~~~~~~~ Touch ID unlock (macOS) ~~~~~~~~~~~~~~~ #
@@ -226,11 +242,12 @@ _touchid_should_use() {
 # typed-ahead), so nothing typed can leak into the password prompt. With no
 # controlling terminal (agent/script) the helper skips Touch ID unless
 # BW_TOUCHID_HEADLESS=true, in which case it shows a bare sheet the local user can
-# tap. Without a terminal the password prompt is not started: nobody could answer
-# it, and it would hold the unlock lock. Writes the raw session key to stdout;
-# diagnostics to stderr.
+# tap. Without a terminal the password prompt is not started, because nobody could
+# answer it. The prompt has no time limit, so the lock is dropped before it: one left
+# open in a forgotten pane must not keep every other caller from asking. Writes the
+# raw session key to stdout; diagnostics to stderr.
 unlock_session() {
-  local account pw session
+  local account pw session reason="no fingerprint, and no terminal to ask for the password" touchid=true
   if [ "$BW_FORCE_PASSWORD" != true ] && touchid_should_use && command -v python3 >/dev/null 2>&1; then
     account=$(bw_account_email)
     if pw=$(python3 "$TOUCHID_RACE" "$KEYCHAIN_HELPER" "$account" "$BW_TOUCHID_TIMEOUT" "$BW_TOUCHID_HEADLESS") && [ -n "$pw" ]; then
@@ -241,10 +258,13 @@ unlock_session() {
       fi
       unset pw
       echo "warning: stored master password did not unlock (rotated?)." >&2
-      echo "         Re-run 'bw-run --setup-touchid' to update it. Using the prompt." >&2
+      echo "         Re-run 'bw-run --setup-touchid' to update it." >&2
+      reason="the stored master password is not valid, and no terminal to ask for it"
+      touchid=false
     fi
   fi
-  has_terminal || refuse_locked "no fingerprint, and no terminal to ask for the password"
+  has_terminal || refuse_locked "$reason" "$touchid"
+  lock drop || true
   bw unlock --raw
 }
 
@@ -333,7 +353,7 @@ resolve_one() {
 
   case "$kind" in
     totp)
-      bw get totp "$rest" --session "$session"
+      BW_SESSION="$session" bw get totp "$rest"
       ;;
     password|username|notes|field)
       printf '%s' "$items_json" | python3 "$RESOLVE_REFS" "$kind" "$rest"
@@ -345,6 +365,9 @@ resolve_one() {
 }
 
 # Unlock Bitwarden (master password prompt) and resolve all secrets to JSON.
+# Neither a secret nor the session key may be an argument of a command, because every
+# user of the machine can read arguments with `ps`: they go through stdin, or through
+# the environment where `bw` offers nothing else.
 resolve_secrets_json() {
   echo "" >&2
   echo "=== Bitwarden Secret Agent ===" >&2
@@ -371,19 +394,21 @@ resolve_secrets_json() {
   [ "$rc" -ne "$EXIT_LOCKED" ] || exit "$EXIT_LOCKED"   # already explained
   [ "$rc" -eq 0 ] || die "bw unlock failed (wrong master password?)"
   [ -n "$session" ] || die "bw unlock returned an empty session key"
+  # After a password prompt: callers that come during the sync wait for this unlock.
+  lock take || true
 
   echo "Syncing vault and fetching secrets (a few seconds)..." >&2
 
   # Refresh the local vault cache so newly-added items are visible. Best-effort:
   # if offline, keep going with whatever is cached rather than failing the run.
-  if ! bw sync --session "$session" >/dev/null 2>&1; then
+  if ! BW_SESSION="$session" bw sync >/dev/null 2>&1; then
     echo "warning: bw sync failed (offline?) — using cached vault" >&2
   fi
 
   # Fetch the whole (AI-only) vault ONCE; every non-totp reference is then
   # extracted locally by resolve_one, instead of spawning `bw get` per secret.
   local all_items
-  if ! all_items=$(bw list items --session "$session" 2>/dev/null); then
+  if ! all_items=$(BW_SESSION="$session" bw list items 2>/dev/null); then
     die "bw list items failed (session invalid or vault locked?)"
   fi
 
@@ -405,7 +430,9 @@ resolve_secrets_json() {
     fi
     [ -n "$value" ] || die "Resolved an empty value for $var_name ($secret_ref)"
 
-    value=$(python3 -c "import json,sys; print(json.dumps(sys.argv[1]))" "$value")
+    value=$(printf '%s' "$value" | python3 -c '
+import json, sys
+print(json.dumps(sys.stdin.buffer.read().decode("utf-8", "surrogateescape")))')
 
     if [ "$first" = true ]; then first=false; else json+=","; fi
     json+="\"$var_name\":$value"
@@ -430,57 +457,68 @@ start_agent() {
 unlock_vault() {
   local terminal=false
   if has_terminal; then terminal=true; fi
+  [[ "$BW_UNLOCK_WAIT" =~ ^[0-9]+$ ]] || die "BW_UNLOCK_WAIT is a number of seconds, not '$BW_UNLOCK_WAIT'"
+  { exec 9>>"$LOCK_PATH"; } 2>/dev/null || die "cannot open the lock file $LOCK_PATH"
 
   if [ "$BW_FORCE_PASSWORD" = true ]; then
     # Typed in the caller's own terminal, so it never waits for a sheet that is
     # open on a Mac out of reach.
     [ "$terminal" = true ] || refuse_locked "--password needs a terminal"
-    take_unlock_lock 0
   else
-    take_unlock_lock "$BW_UNLOCK_WAIT"
+    wait_for_lock
   fi
 
   if ! agent_is_running; then
     # The dialog of the other caller was not answered. Without a terminal, asking
     # again would show one dialog after the other, once per waiting session.
-    if [ "$LOCK_RESULT" != free ] && [ "$terminal" = false ]; then
+    if [ "$terminal" = false ] && [ "$LOCK_RESULT" != free ]; then
       refuse_locked "another call asked for the unlock and did not get it"
     fi
     start_agent
   fi
-  { exec 9>&-; } 2>/dev/null || true   # never pass the lock on to the command
+  exec 9>&-   # never pass the lock on to the command
 }
 
 load_from_agent() {
-  local secrets_json key value
+  local secrets_json entry key
   if ! secrets_json=$(python3 "$AGENT_SCRIPT" --query "$SOCK_PATH"); then
     # The agent reached its TTL between the check and the query.
     [ "$BW_IF_UNLOCKED" = false ] || refuse_locked
     die "the secret agent did not answer, run the command again"
   fi
 
-  while IFS='=' read -r key value; do
+  # NUL ends an entry, the one character no variable can hold, so a value may have
+  # line breaks. `%%=*` and `#*=` split at the first "=" and keep all others.
+  while IFS= read -r -d '' entry; do
+    key="${entry%%=*}"
     if [[ ! "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
       echo "Error: invalid env var name '$key' — skipping" >&2
       continue
     fi
-    export "$key=$value"
-  done < <(python3 -c "
+    export "$key=${entry#*=}"
+  done < <(printf '%s' "$secrets_json" | python3 -c '
 import json, sys
-secrets = json.loads(sys.argv[1])
-for k, v in secrets.items():
-    print(f'{k}={v}')
-" "$secrets_json")
+for name, value in json.load(sys.stdin).items():
+    sys.stdout.buffer.write(f"{name}={value}\0".encode("utf-8", "surrogateescape"))')
 }
 
+# End the agent of this socket and nothing else, and remove what a dead one left.
 stop_agent() {
-  python3 "$AGENT_SCRIPT" --stop "$SOCK_PATH" "$PID_PATH"
+  local pid
+  if pid=$(agent_pid) && kill "$pid" 2>/dev/null; then
+    echo "Agent stopped (PID $pid)"
+  else
+    echo "Agent was not running"
+  fi
+  rm -f "$SOCK_PATH" "$PID_PATH"
 }
 
 # ~~~~~~~~~~~~~~~~~~~~~~~ Main ~~~~~~~~~~~~~~~~~~~~~~~~ #
 
 run_shell=false
-BW_IF_UNLOCKED=false
+# Exported by --if-unlocked, so that a bw-run inside the command does not unlock either.
+: "${BW_IF_UNLOCKED:=false}"
+if_unlocked_option=false
 # Every word that starts with a dash is an option of bw-run or an error. Taking an
 # unknown one for a command would open the unlock dialog for a typo.
 while [ $# -gt 0 ]; do
@@ -505,7 +543,7 @@ while [ $# -gt 0 ]; do
     # Only changes how a locked vault is unlocked; with the agent already running it
     # is a no-op. `bw unlock` reads the password from the terminal, never from argv.
     --password)       BW_FORCE_PASSWORD=true; shift ;;
-    --if-unlocked)    BW_IF_UNLOCKED=true; shift ;;
+    --if-unlocked)    if_unlocked_option=true; shift ;;
     # Drop into an interactive shell with the secrets loaded, so you can use $VAR
     # directly without wrapping every command in bash -c '...'.
     --shell)          run_shell=true; shift ;;
@@ -515,8 +553,11 @@ while [ $# -gt 0 ]; do
   esac
 done
 case "${1:-}" in -*) usage_error "'$1' is not a command" ;; esac
-if [ "$BW_FORCE_PASSWORD" = true ] && [ "$BW_IF_UNLOCKED" = true ]; then
-  usage_error "--password unlocks and --if-unlocked never does, use one of them"
+if [ "$BW_FORCE_PASSWORD" = true ]; then
+  [ "$if_unlocked_option" = false ] || usage_error "--password unlocks and --if-unlocked never does, use one of them"
+  BW_IF_UNLOCKED=false   # asked for by name, which counts more than an inherited mode
+elif [ "$if_unlocked_option" = true ]; then
+  export BW_IF_UNLOCKED=true
 fi
 if [ "$run_shell" = false ] && [ -z "${1:-}" ]; then
   usage

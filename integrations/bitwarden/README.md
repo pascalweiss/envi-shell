@@ -57,12 +57,20 @@ Once the command runs, its own exit code is the result. Before that:
 77 comes from `--if-unlocked`, from a dialog nobody answered, and from a call without a
 terminal when Touch ID cannot be used, because nobody could answer the password prompt.
 
+`--if-unlocked` also holds for a `bw-run` that the command calls itself: it is passed on as
+`BW_IF_UNLOCKED=true`, and only an explicit `--password` overrides it.
+
 ### Several callers at once
 The first caller that finds the vault locked holds a lock while it asks. The others wait for
 it (up to `BW_UNLOCK_WAIT` seconds, default 120) and then use its agent, so there is one
 dialog. If that dialog is not answered, waiting callers without a terminal end with 77
 instead of opening one dialog after the other; a caller on a terminal may then ask itself.
-`--password` never waits, so it works over SSH while a sheet is open on the Mac.
+`--password` never waits, so it works over SSH while a sheet is open on the Mac. The lock is
+not held while a password prompt is open, because a prompt has no time limit.
+
+### Values
+A value arrives as it is in the vault, line breaks inside it included. Only line breaks at its
+very end are dropped, as `$(...)` in a shell does.
 
 ### Usage patterns (cleanest first)
 ```bash

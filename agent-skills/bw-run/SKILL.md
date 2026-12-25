@@ -51,8 +51,8 @@ while the vault is locked. So by default use the calls that never do:
 
 - **Run something only if the vault is unlocked:** `bw-run --if-unlocked <cmd>`. While it is
   locked nothing runs, and the call ends at once with exit code **77** and says what the
-  user has to run. This also covers a tool that calls `bw-run` itself:
-  `bw-run --if-unlocked <tool>`.
+  user has to run. This also covers a tool that calls `bw-run` itself, even
+  when the vault locks while it runs: `bw-run --if-unlocked <tool>`.
 - **Ask for the state:** `bw-run --is-unlocked` exits 0 (unlocked) or 1 (locked).
 - **Wait for it:** tell the user once that you need the vault, then wait in the background
   and go on when the command ends. Where `wait-until` is installed:

@@ -18,8 +18,8 @@ the bash equivalent (FIFO + raw `read` race) leaked typed-ahead into the later
 password prompt and could not disable echo safely.
 
 When there is no controlling terminal (a script or coding agent invoking
-bw-run), there is no keyboard for the keypress escape. By default we bail so the
-caller falls back to the master-password prompt. But if the optional [headless]
+bw-run), there is no keyboard for the keypress escape. By default we bail, and the
+caller ends without unlocking. But if the optional [headless]
 flag is truthy, we instead show a *bare* Touch ID sheet (no keypress race, no
 tty): a local human can still tap the sensor to unlock, bounded by the timeout.
 This is the path that lets an agent trigger the fingerprint prompt.
@@ -78,7 +78,7 @@ def run_headless(helper, account, timeout):
         sys.stdout.buffer.write(proc.stdout)
         sys.stdout.flush()
         return 0
-    eprint("  -> no fingerprint (cancelled or timed out): falling back to the master password.")
+    eprint("  -> no fingerprint (cancelled or timed out).")
     return 11
 
 
@@ -92,7 +92,7 @@ def main():
     # The keypress escape needs a controlling terminal. Without one (a script or
     # coding agent invoking bw-run) there is no keyboard to press: either show a
     # bare Touch ID sheet (headless, opt-in) so a local human can still tap to
-    # unlock, or bail and let the caller fall back to `bw unlock`.
+    # unlock, or bail, and the caller ends without unlocking.
     try:
         tty_fd = os.open("/dev/tty", os.O_RDONLY | os.O_NONBLOCK)
     except OSError:

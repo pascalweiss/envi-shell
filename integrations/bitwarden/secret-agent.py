@@ -18,8 +18,7 @@ Usage (normally called by bw-run.sh, not directly):
     # Query agent (client mode):
     python3 secret-agent.py --query <socket_path>
 
-    # Stop agent:
-    python3 secret-agent.py --stop <socket_path> <pid_file>
+    Stopping it is a SIGTERM, which bw-run.sh sends after checking the process.
 
 Protocol:
     Client connects to socket, agent sends a JSON object with all secrets
@@ -178,40 +177,15 @@ def query_agent(sock_path: str) -> None:
     sys.stdout.write(data.decode("utf-8"))
 
 
-def stop_agent(sock_path: str, pid_file: str) -> None:
-    """Stop the agent daemon."""
-    if os.path.exists(pid_file):
-        try:
-            with open(pid_file, "r") as f:
-                pid = int(f.read().strip())
-            os.kill(pid, signal.SIGTERM)
-            print(f"Agent stopped (PID {pid})")
-        except (ProcessLookupError, ValueError):
-            print("Agent was not running")
-        # Clean up files (agent cleanup might race, so be safe)
-        for path in (pid_file, sock_path):
-            try:
-                os.unlink(path)
-            except FileNotFoundError:
-                pass
-    else:
-        print("Agent not running (no PID file)")
-        if os.path.exists(sock_path):
-            os.unlink(sock_path)
-
-
 def main() -> None:
     if len(sys.argv) < 2:
         print("Usage:", file=sys.stderr)
         print("  Start: echo '{...}' | secret-agent.py <sock> <pid> <ttl>", file=sys.stderr)
         print("  Query: secret-agent.py --query <sock>", file=sys.stderr)
-        print("  Stop:  secret-agent.py --stop <sock> <pid>", file=sys.stderr)
         sys.exit(1)
 
     if sys.argv[1] == "--query":
         query_agent(sys.argv[2])
-    elif sys.argv[1] == "--stop":
-        stop_agent(sys.argv[2], sys.argv[3])
     else:
         sock_path = sys.argv[1]
         pid_file = sys.argv[2]
