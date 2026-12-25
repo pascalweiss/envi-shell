@@ -72,7 +72,7 @@ class BwRun(unittest.TestCase):
         self.pid_file = os.path.join(self.runtime, ".bw-secret-agent.pid")
         os.mkdir(self.runtime)
         os.mkdir(os.path.join(self.dir, "bin"))
-        for name, text in (("bw", BW), ("swift", SWIFT), ("uname", "#!/bin/bash\necho Darwin\n")):
+        for name, text in (("bw", BW), ("swift", SWIFT), ("uname", "#!/bin/bash\necho \"$FAKE_SYSTEM\"\n")):
             path = os.path.join(self.dir, "bin", name)
             with open(path, "w") as f:
                 f.write(text)
@@ -86,7 +86,7 @@ class BwRun(unittest.TestCase):
             "XDG_RUNTIME_DIR": self.runtime, "BW_ENV_FILE": os.path.join(self.dir, "bw-env"),
             "BW_SECRET_AGENT_TTL": "60", "BW_TOUCHID_ENABLED": "auto",
             "BW_TOUCHID_HEADLESS": "true", "BW_TOUCHID_TIMEOUT": "30", "BW_UNLOCK_WAIT": "30",
-            "FAKE_VAULT": os.path.join(self.dir, "vault.json"), "FAKE_LOG": self.log, "FAKE_TOUCH": "accepted", "FAKE_STORED": MASTER,
+            "FAKE_VAULT": os.path.join(self.dir, "vault.json"), "FAKE_LOG": self.log, "FAKE_TOUCH": "accepted", "FAKE_SYSTEM": "Darwin", "FAKE_STORED": MASTER,
             # The sheet stays open until this file exists. By default it is answered at once.
             "FAKE_SHEET_ANSWERED": self.dir,
         }
@@ -262,6 +262,14 @@ class BwRun(unittest.TestCase):
 
     def test_unlock_by_password_on_a_terminal(self):
         code, out, _ = self.run_it("--password", *SHOW_LENGTH, typed=MASTER + "\n")
+        self.assertEqual(code, 0, out)
+        self.assertIn(RAN, out)
+        self.assertEqual((self.count("swift get"), self.count("bw unlock-prompt")), (0, 1))
+
+    def test_linux_asks_for_the_password_and_never_for_touch_id(self):
+        code, _, err = self.run_it("true", FAKE_SYSTEM="Linux")
+        self.assertEqual(code, LOCKED, err)
+        code, out, _ = self.run_it(*SHOW_LENGTH, typed=MASTER + "\n", FAKE_SYSTEM="Linux")
         self.assertEqual(code, 0, out)
         self.assertIn(RAN, out)
         self.assertEqual((self.count("swift get"), self.count("bw unlock-prompt")), (0, 1))
