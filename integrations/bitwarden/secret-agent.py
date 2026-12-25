@@ -7,7 +7,7 @@ ssh-agent-style daemon: secrets are resolved once from Bitwarden (a single
 `bw unlock` with the master password), then held in process memory. Clients
 connect via Unix domain socket to retrieve them. No secrets are written to disk.
 
-This file is a verbatim port of the AgentFactory secret-agent — it is backend
+This file started as a port of the AgentFactory secret-agent and is backend
 agnostic. Only the resolution layer (in bw-run.sh) differs: 1Password's
 `op read` (Touch ID) is replaced by `bw unlock` + `bw get` (master password).
 
@@ -63,16 +63,25 @@ def start_agent(sock_path: str, pid_file: str, ttl: int) -> None:
     # Prepare the response bytes once (immutable after this point)
     response = json.dumps(secrets).encode("utf-8")
 
-    # Clean up stale socket
-    if os.path.exists(sock_path):
-        os.unlink(sock_path)
-
-    # Create Unix domain socket
+    # Create the socket under a name of its own and move it into place once it
+    # listens. The rename replaces a stale socket or another agent's in one step, so
+    # two agents starting together cannot fail on "Address already in use".
+    own_path = f"{sock_path}.{os.getpid()}"
+    if os.path.lexists(own_path):
+        os.unlink(own_path)
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    server.bind(sock_path)
-    os.chmod(sock_path, 0o600)
-    server.listen(5)
+    server.bind(own_path)
+    os.chmod(own_path, 0o600)
+    server.listen(128)  # every session that waited for the unlock connects at once
     server.settimeout(60)  # wake up periodically to check TTL
+    own_inode = os.stat(own_path).st_ino
+    os.rename(own_path, sock_path)
+
+    def owns_socket() -> bool:
+        try:
+            return os.stat(sock_path).st_ino == own_inode
+        except OSError:
+            return False
 
     # Daemonize: fork to background
     pid = os.fork()
@@ -95,18 +104,23 @@ def start_agent(sock_path: str, pid_file: str, ttl: int) -> None:
     os.dup2(devnull, 2)
     os.close(devnull)
 
-    # Set up clean shutdown
+    # Set up clean shutdown. Remove only what is still this agent's own: a newer
+    # agent may have taken over both paths.
     def cleanup(signum=None, frame=None):
         try:
             server.close()
         except Exception:
             pass
         try:
-            os.unlink(sock_path)
+            if owns_socket():
+                os.unlink(sock_path)
         except Exception:
             pass
         try:
-            os.unlink(pid_file)
+            with open(pid_file) as f:
+                own_pid = f.read().strip() == str(os.getpid())
+            if own_pid:
+                os.unlink(pid_file)
         except Exception:
             pass
         sys.exit(0)
@@ -116,18 +130,23 @@ def start_agent(sock_path: str, pid_file: str, ttl: int) -> None:
 
     deadline = time.monotonic() + ttl
 
-    # Serve loop
-    while time.monotonic() < deadline:
+    # Serve loop. An agent whose socket was replaced or removed can no longer be
+    # reached, so it ends instead of keeping the secrets in memory until the TTL.
+    while time.monotonic() < deadline and owns_socket():
         try:
             conn, _ = server.accept()
-            try:
-                conn.sendall(response)
-            finally:
-                conn.close()
         except socket.timeout:
             continue
         except OSError:
             break
+        # A client that hangs up early or never reads must not end or block the agent.
+        try:
+            conn.settimeout(5)
+            conn.sendall(response)
+        except OSError:
+            pass
+        finally:
+            conn.close()
 
     cleanup()
 
@@ -141,7 +160,7 @@ def query_agent(sock_path: str) -> None:
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         client.connect(sock_path)
-    except ConnectionRefusedError:
+    except (ConnectionRefusedError, FileNotFoundError):
         print("Error: agent not running (connection refused)", file=sys.stderr)
         sys.exit(1)
 
@@ -152,6 +171,9 @@ def query_agent(sock_path: str) -> None:
             break
         data += chunk
     client.close()
+    if not data:
+        print("Error: agent sent nothing", file=sys.stderr)
+        sys.exit(1)
 
     sys.stdout.write(data.decode("utf-8"))
 

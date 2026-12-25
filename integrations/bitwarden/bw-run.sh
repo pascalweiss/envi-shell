@@ -18,7 +18,9 @@
 # Usage (exposed system-wide as the `bw-run` executable in executables/bin):
 #   bw-run <command> [args...]
 #   bw-run --password <command> [args...]   (skip Touch ID, type the master password)
-#   bw-run --agent-status
+#   bw-run --if-unlocked <command> [args...] (never unlock: exit 77 while locked)
+#   bw-run --is-unlocked                    (exit 0 unlocked, 1 locked; no dialog)
+#   bw-run --agent-status                   (the same in words, always exit 0)
 #   bw-run --stop-agent
 #   bw-run --setup-touchid | --remove-touchid | --touchid-status   (macOS)
 #
@@ -32,9 +34,13 @@
 #      (no master password, no `bw`, no disk).
 #   3. Agent auto-exits after the TTL (BW_SECRET_AGENT_TTL, default 1h).
 #
+# Several callers that find the vault locked share one unlock: the first one holds
+# a lock while it asks, the others wait for it and then use its agent.
+#
 # On disk (NO secrets):
 #   - <runtime-dir>/.bw-secret-agent.sock   (Unix socket, filesystem entry only)
 #   - <runtime-dir>/.bw-secret-agent.pid    (PID number only)
+#   - <runtime-dir>/.bw-secret-agent.lock   (always empty, held during an unlock)
 #   runtime-dir = $XDG_RUNTIME_DIR (Linux) or $TMPDIR (macOS) or /tmp
 #
 # Prerequisites:
@@ -66,8 +72,8 @@ RESOLVE_REFS="$SCRIPT_DIR/resolve-refs.py"
 # Headless Touch ID: when bw-run is invoked WITHOUT a controlling terminal (a
 # script or coding agent, which has no keyboard for the keypress escape), still
 # pop a bare Touch ID sheet on the Mac so a local human can unlock by tapping the
-# sensor. `true` enables it; default `false` keeps the old behaviour (no tty ->
-# skip Touch ID -> master-password prompt, which an agent cannot answer). Set to
+# sensor. `true` enables it; with the default `false` such a call ends with exit
+# code 77, because without a terminal nobody can answer a password prompt. Set to
 # `true` in config/envi_env on a Mac you sit at; leave `false` on machines you
 # only reach over SSH (else an agent there would pop a sheet nobody can tap).
 : "${BW_TOUCHID_HEADLESS:=false}"
@@ -81,19 +87,90 @@ RUNTIME_DIR="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
 RUNTIME_DIR="${RUNTIME_DIR%/}"
 SOCK_PATH="$RUNTIME_DIR/.bw-secret-agent.sock"
 PID_PATH="$RUNTIME_DIR/.bw-secret-agent.pid"
+LOCK_PATH="$RUNTIME_DIR/.bw-secret-agent.lock"
+# How long a caller waits for the unlock another one has started (seconds). Longer
+# than the Touch ID sheet plus `bw unlock` and `bw sync` take together.
+: "${BW_UNLOCK_WAIT:=120}"
+# Exit code for "the vault is locked and this call does not unlock it" (EX_NOPERM).
+EXIT_LOCKED=77
 
 # ~~~~~~~~~~~~~~~~~~~~~~ Helpers ~~~~~~~~~~~~~~~~~~~~~~ #
 
 die() { echo "Error: $*" >&2; exit 1; }
 
-# Check if the agent is running and responsive
+usage() {
+  cat <<'USAGE'
+Usage: bw-run [--password | --if-unlocked] <command> [args...]
+
+Options:
+  --if-unlocked     Run the command only if the vault is unlocked already. While it
+                    is locked, open no dialog and end with exit code 77
+  --password        Unlock with the master password, skip Touch ID (for SSH);
+                    combine: bw-run --password true | --password --shell
+  --shell           Open a shell with the secrets loaded (use $VAR directly)
+  --is-unlocked     Exit 0 if the vault is unlocked, 1 if not. Never opens a dialog
+  --agent-status    Say whether the agent is running (always exits 0)
+  --stop-agent      Stop the background secret agent (wipes secrets from memory)
+  --setup-touchid   (macOS) store the master password behind Touch ID for unlock
+  --remove-touchid  (macOS) remove the Touch ID stored master password
+  --touchid-status  (macOS) show whether Touch ID unlock is active
+  -h, --help        Show this help
+  --                End of the options, the command follows
+USAGE
+}
+
+usage_error() { { echo "Error: $*"; echo; usage; } >&2; exit 2; }
+
+# End without having run anything, because the vault is locked.
+refuse_locked() {
+  {
+    echo "bw-run: the vault is locked${1:+ ($1)}. The command was not run."
+    echo "The user unlocks it with 'bw-run true' (Touch ID, at the Mac) or, in a"
+    echo "terminal and over SSH (ssh -t), with 'bw-run --password true'."
+  } >&2
+  exit "$EXIT_LOCKED"
+}
+
+# True when the agent for this socket is alive. It looks at the process and never
+# connects: an agent started by an older version ends when a client hangs up early.
+# Comparing the command line keeps a recycled PID from passing for the agent.
 agent_is_running() {
   [ -S "$SOCK_PATH" ] || return 1
-  [ -f "$PID_PATH" ] || return 1
-  local pid
+  local pid cmd
   pid=$(cat "$PID_PATH" 2>/dev/null) || return 1
-  kill -0 "$pid" 2>/dev/null || return 1
-  return 0
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  cmd=$(ps -ww -p "$pid" -o command= 2>/dev/null) || return 1
+  [[ "$cmd" == *"secret-agent.py $SOCK_PATH $PID_PATH"* ]]
+}
+
+# True with a controlling terminal, where a person can type the master password.
+has_terminal() { ( : </dev/tty ) 2>/dev/null; }
+
+# Take the unlock lock, waiting up to $1 seconds. Sets LOCK_RESULT to `free` (got it
+# at once), `waited` (got it after another caller's unlock) or `busy` (not taken).
+# flock belongs to the open file, so it stays with this shell's fd 9 after python
+# has exited, and the system drops it when the last holder of the fd is gone.
+LOCK_RESULT=""
+take_unlock_lock() {
+  if ! { exec 9>>"$LOCK_PATH"; } 2>/dev/null; then LOCK_RESULT=busy; return; fi
+  LOCK_RESULT=$(python3 -c '
+import fcntl, sys, time
+deadline = time.monotonic() + float(sys.argv[1])
+result = "free"
+while True:
+    try:
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except OSError:
+        if time.monotonic() >= deadline:
+            result = "busy"
+            break
+        if result == "free":
+            print("Another bw-run is unlocking the vault, waiting for it...", file=sys.stderr)
+        result = "waited"
+        time.sleep(0.2)
+print(result)
+' "$1") || LOCK_RESULT=busy
 }
 
 # ~~~~~~~~~~~~~~~~ Touch ID unlock (macOS) ~~~~~~~~~~~~~~~ #
@@ -149,7 +226,9 @@ _touchid_should_use() {
 # typed-ahead), so nothing typed can leak into the password prompt. With no
 # controlling terminal (agent/script) the helper skips Touch ID unless
 # BW_TOUCHID_HEADLESS=true, in which case it shows a bare sheet the local user can
-# tap. Writes the raw session key to stdout; diagnostics to stderr.
+# tap. Without a terminal the password prompt is not started: nobody could answer
+# it, and it would hold the unlock lock. Writes the raw session key to stdout;
+# diagnostics to stderr.
 unlock_session() {
   local account pw session
   if [ "$BW_FORCE_PASSWORD" != true ] && touchid_should_use && command -v python3 >/dev/null 2>&1; then
@@ -165,6 +244,7 @@ unlock_session() {
       echo "         Re-run 'bw-run --setup-touchid' to update it. Using the prompt." >&2
     fi
   fi
+  has_terminal || refuse_locked "no fingerprint, and no terminal to ask for the password"
   bw unlock --raw
 }
 
@@ -286,7 +366,10 @@ resolve_secrets_json() {
   # Unlock once (Touch ID on macOS if configured, else master-password prompt).
   # Capture the session key on stdout; any prompt goes to the tty / GUI.
   local session
-  session=$(unlock_session) || die "bw unlock failed (wrong master password?)"
+  local rc=0
+  session=$(unlock_session) || rc=$?
+  [ "$rc" -ne "$EXIT_LOCKED" ] || exit "$EXIT_LOCKED"   # already explained
+  [ "$rc" -eq 0 ] || die "bw unlock failed (wrong master password?)"
   [ -n "$session" ] || die "bw unlock returned an empty session key"
 
   echo "Syncing vault and fetching secrets (a few seconds)..." >&2
@@ -337,12 +420,44 @@ resolve_secrets_json() {
 start_agent() {
   local secrets_json
   secrets_json=$(resolve_secrets_json)
-  echo "$secrets_json" | python3 "$AGENT_SCRIPT" "$SOCK_PATH" "$PID_PATH" "$AGENT_TTL" >&2
+  # Somebody may have unlocked meanwhile (`--password` does not wait for the lock).
+  if agent_is_running; then return 0; fi
+  # The agent outlives this script, so it must not inherit the lock (fd 9).
+  echo "$secrets_json" | python3 "$AGENT_SCRIPT" "$SOCK_PATH" "$PID_PATH" "$AGENT_TTL" >&2 9>&-
+}
+
+# Unlock the vault, so that callers who need it at the same time cause one dialog.
+unlock_vault() {
+  local terminal=false
+  if has_terminal; then terminal=true; fi
+
+  if [ "$BW_FORCE_PASSWORD" = true ]; then
+    # Typed in the caller's own terminal, so it never waits for a sheet that is
+    # open on a Mac out of reach.
+    [ "$terminal" = true ] || refuse_locked "--password needs a terminal"
+    take_unlock_lock 0
+  else
+    take_unlock_lock "$BW_UNLOCK_WAIT"
+  fi
+
+  if ! agent_is_running; then
+    # The dialog of the other caller was not answered. Without a terminal, asking
+    # again would show one dialog after the other, once per waiting session.
+    if [ "$LOCK_RESULT" != free ] && [ "$terminal" = false ]; then
+      refuse_locked "another call asked for the unlock and did not get it"
+    fi
+    start_agent
+  fi
+  { exec 9>&-; } 2>/dev/null || true   # never pass the lock on to the command
 }
 
 load_from_agent() {
   local secrets_json key value
-  secrets_json=$(python3 "$AGENT_SCRIPT" --query "$SOCK_PATH")
+  if ! secrets_json=$(python3 "$AGENT_SCRIPT" --query "$SOCK_PATH"); then
+    # The agent reached its TTL between the check and the query.
+    [ "$BW_IF_UNLOCKED" = false ] || refuse_locked
+    die "the secret agent did not answer, run the command again"
+  fi
 
   while IFS='=' read -r key value; do
     if [[ ! "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
@@ -365,58 +480,50 @@ stop_agent() {
 # ~~~~~~~~~~~~~~~~~~~~~~~ Main ~~~~~~~~~~~~~~~~~~~~~~~~ #
 
 run_shell=false
-if [ "${1:-}" = "--password" ]; then
-  # Only changes how a locked vault is unlocked; with the agent already running it
-  # is a no-op. `bw unlock` reads the password from the terminal, never from argv.
-  BW_FORCE_PASSWORD=true
-  shift
+BW_IF_UNLOCKED=false
+# Every word that starts with a dash is an option of bw-run or an error. Taking an
+# unknown one for a command would open the unlock dialog for a typo.
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help)        usage; exit 0 ;;
+    --is-unlocked)
+      if agent_is_running; then echo "unlocked"; exit 0; fi
+      echo "locked"; exit 1
+      ;;
+    --agent-status)
+      if agent_is_running; then
+        echo "Agent running (PID $(cat "$PID_PATH" 2>/dev/null), socket $SOCK_PATH)"
+      else
+        echo "Agent not running"
+      fi
+      exit 0
+      ;;
+    --stop-agent)     stop_agent; exit 0 ;;
+    --setup-touchid)  setup_touchid; exit 0 ;;
+    --remove-touchid) remove_touchid; exit 0 ;;
+    --touchid-status) touchid_status; exit 0 ;;
+    # Only changes how a locked vault is unlocked; with the agent already running it
+    # is a no-op. `bw unlock` reads the password from the terminal, never from argv.
+    --password)       BW_FORCE_PASSWORD=true; shift ;;
+    --if-unlocked)    BW_IF_UNLOCKED=true; shift ;;
+    # Drop into an interactive shell with the secrets loaded, so you can use $VAR
+    # directly without wrapping every command in bash -c '...'.
+    --shell)          run_shell=true; shift ;;
+    --)               shift; break ;;
+    -*)               usage_error "unknown option '$1'" ;;
+    *)                break ;;
+  esac
+done
+case "${1:-}" in -*) usage_error "'$1' is not a command" ;; esac
+if [ "$BW_FORCE_PASSWORD" = true ] && [ "$BW_IF_UNLOCKED" = true ]; then
+  usage_error "--password unlocks and --if-unlocked never does, use one of them"
 fi
-case "${1:-}" in
-  --stop-agent)
-    stop_agent
-    exit 0
-    ;;
-  --agent-status)
-    if agent_is_running; then
-      echo "Agent running (PID $(cat "$PID_PATH" 2>/dev/null), socket $SOCK_PATH)"
-    else
-      echo "Agent not running"
-    fi
-    exit 0
-    ;;
-  --setup-touchid)
-    setup_touchid
-    exit 0
-    ;;
-  --remove-touchid)
-    remove_touchid
-    exit 0
-    ;;
-  --touchid-status)
-    touchid_status
-    exit 0
-    ;;
-  --shell)
-    # Drop into an interactive shell with the secrets loaded, so you can use
-    # $VAR directly without wrapping every command in bash -c '...'.
-    run_shell=true
-    shift
-    ;;
-  "")
-    echo "Usage: bw-run [--password] <command> [args...]"
-    echo ""
-    echo "Options:"
-    echo "  --password        Unlock with the master password, skip Touch ID (for SSH);"
-    echo "                    combine: bw-run --password true | --password --shell"
-    echo "  --shell           Open a shell with the secrets loaded (use \$VAR directly)"
-    echo "  --stop-agent      Stop the background secret agent (wipes secrets from memory)"
-    echo "  --agent-status    Check if the agent is running"
-    echo "  --setup-touchid   (macOS) store the master password behind Touch ID for unlock"
-    echo "  --remove-touchid  (macOS) remove the Touch ID stored master password"
-    echo "  --touchid-status  (macOS) show whether Touch ID unlock is active"
-    exit 1
-    ;;
-esac
+if [ "$run_shell" = false ] && [ -z "${1:-}" ]; then
+  usage
+  exit 1
+fi
+
+if [ "$BW_IF_UNLOCKED" = true ] && ! agent_is_running; then refuse_locked; fi
 
 # Validate prerequisites
 command -v bw &> /dev/null || die "Bitwarden CLI (bw) not found. Install: brew install bitwarden-cli"
@@ -425,7 +532,7 @@ command -v python3 &> /dev/null || die "Python 3 not found."
 
 # Ensure agent is running (start if needed), then run the command with secrets
 if ! agent_is_running; then
-  start_agent
+  unlock_vault
 fi
 load_from_agent
 
