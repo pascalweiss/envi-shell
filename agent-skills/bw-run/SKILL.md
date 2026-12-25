@@ -45,21 +45,36 @@ a secret is set, print its length, never its content.
 - Interactive shell with secrets loaded, then use $VAR normally:
     bw-run --shell
 
-## Availability
-- Check first: `bw-run --agent-status`. If it says "not running", the vault is locked.
-- To unlock, just run the `bw-run <cmd>` you need (e.g. `bw-run true`). On a Mac with
-  headless Touch ID enabled (`BW_TOUCHID_HEADLESS=true`, see `bw-run --touchid-status`),
-  this pops a Touch ID sheet on the Mac: tell the user to tap the sensor, and the unlock
-  completes without a new terminal. The sheet auto-dismisses after `BW_TOUCHID_TIMEOUT`s.
-- If headless Touch ID is off, or the sheet times out, or you get a "readline was closed"
-  style failure (no terminal, so the master-password prompt can't be answered), fall back
-  to asking the user to run `bw-run --password true` in their own terminal once to unlock
-  (over SSH this skips the Touch ID sheet and asks for the master password directly). Never try to supply the
-  password, and never put a password on a command line or in the environment.
+## When the vault is locked: never surprise the user with a dialog
+A plain `bw-run <cmd>` opens a Touch ID sheet or a password prompt on the user's screen
+while the vault is locked. So by default use the calls that never do:
+
+- **Run something only if the vault is unlocked:** `bw-run --if-unlocked <cmd>`. While it is
+  locked nothing runs, and the call ends at once with exit code **77** and says what the
+  user has to run. This also covers a tool that calls `bw-run` itself, even
+  when the vault locks while it runs: `bw-run --if-unlocked <tool>`.
+- **Ask for the state:** `bw-run --is-unlocked` exits 0 (unlocked) or 1 (locked).
+- **Wait for it:** tell the user once that you need the vault, then wait in the background
+  and go on when the command ends. Where `wait-until` is installed:
+      wait-until --name "Bitwarden unlocked" -- bw-run --is-unlocked
+  otherwise (it gives up after 4 hours with exit code 1):
+      for i in $(seq 720); do bw-run --is-unlocked >/dev/null && exit 0; sleep 20; done; exit 1
+  Run it as a background command of its own. Never put a plain `bw-run <cmd>` into such a
+  loop: it would open a dialog on every round.
+
+**Open the dialog only when the user is known to be at the Mac**, because they just said so
+or asked for the unlock: run `bw-run true` and tell them to tap the sensor. Callers that need
+the vault at the same time share that one dialog. Exit code 77 means that nobody
+answered it or that no dialog was possible: do not repeat it, ask the user to run
+`bw-run true` at the Mac, or `bw-run --password true` in a terminal of their own (over SSH
+with `ssh -t`), and wait as above. Never try to supply the password, and never put a
+password on a command line or in the environment.
+
+- An unknown option is an error (exit code 2), `bw-run --help` lists all of them.
 - `bw-run --stop-agent` wipes the secrets from memory; the agent also auto-expires.
 
 ## Which secrets exist
-- Run `bw-run-selftest`, it lists each provisioned variable with its length (never the
+- Run `bw-run --if-unlocked bw-run-selftest`, it lists each provisioned variable with its length (never the
   value), so you can see what is available without revealing anything.
 - The reference list (variable names only, no secret values) lives in
   `~/.envi/integrations/bitwarden/bw-env`.

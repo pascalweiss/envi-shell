@@ -6,8 +6,9 @@
 # in every shell and script that inherits envi's PATH — not just interactive zsh.
 # It simply execs the real wrapper in the bitwarden integration folder.
 #
-#   bw-run [--password] <command> [args...]
-#   bw-run --agent-status
-#   bw-run --stop-agent
+#   bw-run <command> [args...]                (unlocks the vault first if needed)
+#   bw-run --if-unlocked <command> [args...]  (exit 77 instead of a dialog)
+#   bw-run --is-unlocked                      (exit 0 or 1, never a dialog)
+#   bw-run --help                             (all options)
 
 exec "${ENVI_HOME:-$HOME/.envi}/integrations/bitwarden/bw-run.sh" "$@"

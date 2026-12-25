@@ -18,6 +18,7 @@ macOS you can optionally unlock with **Touch ID** instead (see below).
 | `touchid-race.py` | macOS-only: race the Touch ID sheet against a keypress (finger vs. any key) |
 | `resolve-refs.py` | Extract one bw-env reference from a single `bw list items` dump (no per-secret `bw get`) |
 | `bw-env.example`  | Copy to `bw-env`, list your secret references (no secrets) |
+| `test/test_bw_run.py` | Tests with stand-ins for `bw` and Touch ID, no real vault and no dialog |
 | `init.sh` | Exposes the `bw-run` command; defaults `BW_SECRET_AGENT_TTL` |
 
 ## One-time setup (per machine)
@@ -37,9 +38,39 @@ exec zsh                               # pick up the `bw-run` command
 bw-run <command> [args...]   # first run: prompts master password once
 bw-run --shell               # open a shell with secrets loaded (use $VAR directly)
 bw-run --password true       # unlock with the master password, no Touch ID (SSH)
-bw-run --agent-status
+bw-run --if-unlocked <cmd>   # run only if unlocked already, else exit 77, no dialog
+bw-run --is-unlocked         # exit 0 unlocked, 1 locked, no dialog
+bw-run --agent-status        # the same in words, always exits 0
 bw-run --stop-agent          # wipe secrets from memory now
+bw-run --help
 ```
+
+### Exit codes
+Once the command runs, its own exit code is the result. Before that:
+
+| Code | Meaning |
+|------|---------|
+| 1 | an error (not logged in, wrong password, no `bw-env`), or no command given |
+| 2 | wrong usage: an unknown option is never taken for a command |
+| 77 | the vault is locked, and this call did not unlock it; the command was not run |
+
+77 comes from `--if-unlocked`, from a dialog nobody answered, and from a call without a
+terminal when Touch ID cannot be used, because nobody could answer the password prompt.
+
+`--if-unlocked` also holds for a `bw-run` that the command calls itself: it is passed on as
+`BW_IF_UNLOCKED=true`, and only an explicit `--password` overrides it.
+
+### Several callers at once
+The first caller that finds the vault locked holds a lock while it asks. The others wait for
+it (up to `BW_UNLOCK_WAIT` seconds, default 120) and then use its agent, so there is one
+dialog. If that dialog is not answered, waiting callers without a terminal end with 77
+instead of opening one dialog after the other; a caller on a terminal may then ask itself.
+`--password` never waits, so it works over SSH while a sheet is open on the Mac. The lock is
+not held while a password prompt is open, because a prompt has no time limit.
+
+### Values
+A value arrives as it is in the vault, line breaks inside it included. Only line breaks at its
+very end are dropped, as `$(...)` in a shell does.
 
 ### Usage patterns (cleanest first)
 ```bash
@@ -59,7 +90,7 @@ bw-run bash -c 'curl -H "Authorization: Token $PAPERLESS_TOKEN" https://.../api/
 Never print the value: avoid `env`, `echo $VAR`, `curl -v`.
 - TTL: `BW_SECRET_AGENT_TTL` seconds (default 3600). Per-machine override in `config/envi_env`.
 - Disable entirely: `BW_SECRETS_ENABLED=false`.
-- Socket/PID live in `$XDG_RUNTIME_DIR` (Linux) or `$TMPDIR` (macOS), never secrets.
+- Socket, PID file and lock live in `$XDG_RUNTIME_DIR` (Linux) or `$TMPDIR` (macOS), never secrets.
 
 ## Touch ID unlock (macOS)
 Replace the once-per-TTL master-password prompt with a fingerprint. Opt-in:
@@ -92,8 +123,8 @@ sheet times out after `BW_TOUCHID_TIMEOUT` seconds and falls back to the passwor
 
 **No controlling terminal (scripts / coding agents).** A script or coding agent
 running `bw-run` has no keyboard for the keypress escape. By default Touch ID is
-then skipped and it falls back to the master-password prompt (which the agent
-cannot answer). Set `BW_TOUCHID_HEADLESS=true` and it instead pops a **bare Touch
+then skipped, and since nobody could answer the master-password prompt either, the
+call ends with exit code 77. Set `BW_TOUCHID_HEADLESS=true` and it instead pops a **bare Touch
 ID sheet** on the Mac (no keypress escape, still bounded by `BW_TOUCHID_TIMEOUT`):
 the agent runs `bw-run`, you tap the sensor, and the unlock completes, no extra
 terminal needed. Enable this only on a Mac you physically sit at. Leave it `false`
@@ -139,7 +170,8 @@ The bw CLI is single-account. Keep it logged into the AI account only; use the
 desktop app/browser for your main vault.
 
 ## Remote hosts
-Same flow: SSH in, `bw-run <cmd>`, type the master password once per TTL.
+Same flow: SSH in, `bw-run <cmd>`, type the master password once per TTL. A command given
+to ssh directly needs a terminal for the prompt: `ssh -t <host> bw-run <cmd>`.
 Note: this assumes an interactive session to type the password. Fully unattended
 cron jobs have no human to unlock, that case would need `bw`'s `--passwordfile`
 / `BW_PASSWORD`, which reintroduces a secret at rest, so it is intentionally not
